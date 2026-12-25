@@ -1,7 +1,6 @@
 """
 PAN verifier — Vercel serverless.
-Proxy baked into the code (HARDCODED_PROXIES).
-Seed session baked in (SEED_CI_SESSION).
+Proxy pool baked in + auto-rotate. Seed session baked in.
 
 Routes:
   GET  /verify?pan=XXXXX
@@ -32,20 +31,22 @@ VERIFY_URL  = "https://www.loan112.com/pancard-verify"
 IMPERSONATE   = "chrome124"
 PROXY_TIMEOUT = 20
 
-# ============ EDIT THESE TWO BLOCKS ============
+# ============ EDIT ============
 
-# Seed session — replace if it expires.
 SEED_CI_SESSION = "ap63fteaucsom4vcm9q6ja1l54g9v9qrye"
 
-# Proxies — put your residential/ISP proxies here, one per entry.
-# Format: "http://user:pass@host:port"  or  "http://host:port"
-# Empty list = direct (will 403 from Vercel).
+# Proxy pool — first working one wins. Put your residential/ISP proxies
+# at the FRONT of this list. Format: "http://user:pass@host:port"
 HARDCODED_PROXIES = [
-    # "http://user:pass@1.2.3.4:8080",
-    # "http://user:pass@5.6.7.8:9090",
+    # --- put your paid residential proxies here (top priority) ---
+    # "http://user:pass@residential-host:port",
+
+    # --- free fallbacks (usually flaky, kept for auto-try) ---
+    "http://proxy.scrapeops.io:5353",
+    "http://proxy.crawlera.com:8011",
 ]
 
-# ================================================
+# ================================
 
 GENDER_MAP = {"1": "male", "2": "female"}
 
@@ -87,7 +88,6 @@ def _valid_proxy(p: str | None) -> str | None:
     return p
 
 
-# Loaded at import — picks the first valid proxy from HARDCODED_PROXIES.
 PROXIES: list[str] = []
 for _p in HARDCODED_PROXIES:
     _v = _valid_proxy(_p)
@@ -221,115 +221,105 @@ def _parse_payload(r) -> tuple[int, str, dict, str]:
 
 # ---------- core verify ----------
 
-def verify_pan(pan: str) -> dict:
-    pan = pan.strip().upper()
-    if not pan:
-        send_sms("PAN verification error: PAN number is required")
-        return {"status": 0, "message": "PAN number is required", "timestamp": now_local()}
-
+def _try_with_proxy(pan: str, proxy: str | None) -> tuple[int, str, dict, str, bool]:
+    """
+    Returns (api_status, api_message, inner, raw_err, need_rotate).
+    need_rotate=True means this proxy is dead/blocked — caller should try next.
+    """
     seed = _current_seed()
-    proxy = current_proxy()
     session = _build_session(seed, proxy)
 
-    # first attempt
     try:
         r = _post_verify(session, pan)
     except Exception:
-        # retry once on fresh socket (same proxy)
         session = _build_session(seed, proxy)
         try:
             r = _post_verify(session, pan)
-        except Exception as e2:
-            # dead proxy -> rotate to next in pool
-            if len(PROXIES) > 1:
-                proxy = rotate_proxy()
-                session = _build_session(seed, proxy)
-                try:
-                    r = _post_verify(session, pan)
-                except Exception as e3:
-                    send_sms(f"PAN verification error: {e3}")
-                    return {"status": 0, "message": f"request failed: {e3}", "timestamp": now_local()}
-            else:
-                send_sms(f"PAN verification error: {e2}")
-                return {"status": 0, "message": f"request failed: {e2}", "timestamp": now_local()}
+        except Exception:
+            return 0, "request failed", {}, "proxy/socket error", True
 
-    # 401/403 -> prime through same proxy and retry
+    # blocked at WAF -> try prime; if prime also fails -> this proxy is dead
     if r.status_code in (401, 403):
         new_ci = _prime(session, proxy)
         if new_ci:
             session = _build_session(new_ci, proxy)
             try:
                 r = _post_verify(session, pan)
-            except Exception as e:
-                send_sms(f"PAN verification: re-prime verify failed: {e}")
-                return {"status": 0, "message": f"re-prime verify failed: {e}", "timestamp": now_local()}
-        else:
-            send_sms(f"PAN verification: prime failed (HTTP {r.status_code}) — proxy likely blocked")
-            return {
-                "status": 0,
-                "message": f"prime failed — proxy IP likely blocked (HTTP {r.status_code})",
-                "timestamp": now_local(),
-            }
+            except Exception:
+                return 0, "re-prime verify failed", {}, "proxy error", True
+        if r.status_code in (401, 403):
+            return 0, f"blocked (HTTP {r.status_code})", {}, r.text[:200], True
 
     api_status, api_message, inner, raw_err = _parse_payload(r)
 
     if raw_err:
-        append_response({
-            "timestamp": now_local(), "timestamp_iso": now_iso(),
-            "pan": pan, "http_code": r.status_code,
-            "status": "invalid_response", "raw_response": raw_err,
-        })
-        send_sms(f"Invalid response from PAN verification server | HTTP: {r.status_code}")
-        return {
-            "status": 0, "message": "Invalid response from PAN verification server",
-            "timestamp": now_local(), "raw": raw_err,
-        }
+        # HTML response -> proxy/WAF block, rotate
+        return 0, "invalid response", {}, raw_err, True
 
-    append_response({
-        "timestamp": now_local(), "timestamp_iso": now_iso(),
-        "pan": pan, "http_code": r.status_code, "response": {
-            "status": api_status, "message": api_message,
-            "data": {
-                "pan_verified_status": inner.get("pan_verified_status", 0),
-                "full_name":           inner.get("full_name", ""),
-                "father_name":         inner.get("father_name", ""),
-                "dob":                 inner.get("dob", ""),
-                "gender":              _norm_gender(inner.get("gender", "")),
-            },
-        },
-    })
-
-    # logical session expiry inside 200 -> prime through same proxy, retry once
     if str(api_status) == "4" and api_message.lower() == "session expired":
-        send_sms("PAN verification: Session Expired — re-priming")
         new_ci = _prime(session, proxy)
         if new_ci:
             session = _build_session(new_ci, proxy)
             try:
                 r2 = _post_verify(session, pan)
                 api_status, api_message, inner, raw_err = _parse_payload(r2)
-                append_response({
-                    "timestamp": now_local(), "timestamp_iso": now_iso(),
-                    "pan": pan, "http_code": r2.status_code,
-                    "response": {"status": api_status, "message": api_message},
-                    "note": "after_reprime",
-                })
-            except Exception as e:
-                send_sms(f"PAN verification: re-prime failed: {e}")
+            except Exception:
+                return 0, "re-prime failed", {}, "proxy error", True
 
-    elif str(api_status) != "1" and api_message:
-        send_sms(f"PAN verification error: {api_message}")
+    return api_status, api_message, inner, raw_err, False
 
+
+def verify_pan(pan: str) -> dict:
+    pan = pan.strip().upper()
+    if not pan:
+        send_sms("PAN verification error: PAN number is required")
+        return {"status": 0, "message": "PAN number is required", "timestamp": now_local()}
+
+    attempts = len(PROXIES) if PROXIES else 1
+    last_err = None
+    used_proxy = None
+
+    for i in range(attempts):
+        proxy = current_proxy()
+        used_proxy = proxy
+        api_status, api_message, inner, raw_err, need_rotate = _try_with_proxy(pan, proxy)
+
+        if not need_rotate:
+            # success or real business error — log and return
+            append_response({
+                "timestamp": now_local(), "timestamp_iso": now_iso(),
+                "pan": pan, "proxy": proxy or "direct",
+                "response": {"status": api_status, "message": api_message},
+            })
+
+            if str(api_status) != "1" and api_message:
+                send_sms(f"PAN verification error: {api_message}")
+
+            return {
+                "status":    api_status,
+                "message":   api_message,
+                "data": {
+                    "pan_verified_status": inner.get("pan_verified_status", 0),
+                    "full_name":           inner.get("full_name", ""),
+                    "father_name":         inner.get("father_name", ""),
+                    "dob":                 inner.get("dob", ""),
+                    "gender":              _norm_gender(inner.get("gender", "")),
+                },
+                "proxy_used": proxy or "direct",
+                "timestamp": now_local(),
+            }
+
+        last_err = raw_err
+        if len(PROXIES) > 1:
+            rotate_proxy()
+
+    send_sms(f"PAN verification failed on all proxies: {last_err}")
     return {
-        "status":    api_status,
-        "message":   api_message,
-        "data": {
-            "pan_verified_status": inner.get("pan_verified_status", 0),
-            "full_name":           inner.get("full_name", ""),
-            "father_name":         inner.get("father_name", ""),
-            "dob":                 inner.get("dob", ""),
-            "gender":              _norm_gender(inner.get("gender", "")),
-        },
+        "status": 0,
+        "message": "all proxies failed",
+        "last_error": last_err,
+        "proxy_used": used_proxy or "direct",
+        "proxy_pool": len(PROXIES),
         "timestamp": now_local(),
     }
 
