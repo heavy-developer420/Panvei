@@ -1,7 +1,7 @@
 """
 PAN verifier — Vercel serverless.
-Single handler, all logic inside. No .env needed —
-set CI_SESSION / PROXY_URL in the Vercel dashboard if you want to override.
+Proxy baked into the code (HARDCODED_PROXIES).
+Seed session baked in (SEED_CI_SESSION).
 
 Routes:
   GET  /verify?pan=XXXXX
@@ -24,18 +24,28 @@ RESPONSE_FILE = Path("/tmp/responses.json")
 SMS_LOG_FILE  = Path("/tmp/sms-log.json")
 
 SMS_NUMBER  = "81029884"
-SMS_API_URL = os.environ.get("SMS_API_URL", "https://example.invalid/ht.php")
+SMS_API_URL = "https://example.invalid/ht.php"
 
 LANDING_URL = "https://www.loan112.com/check-eligibility"
 VERIFY_URL  = "https://www.loan112.com/pancard-verify"
 
-IMPERSONATE   = os.environ.get("IMPERSONATE", "chrome124")
-PROXY_TIMEOUT = int(os.environ.get("PROXY_TIMEOUT", "20"))
+IMPERSONATE   = "chrome124"
+PROXY_TIMEOUT = 20
 
-SEED_CI_SESSION = os.environ.get("CI_SESSION", "ap63fteaucsom4vcm9q6ja1l54g9v9qrye")
+# ============ EDIT THESE TWO BLOCKS ============
 
-_raw_proxies = os.environ.get("PROXY_LIST", "") or os.environ.get("PROXY_URL", "")
-PROXIES = [p.strip() for p in _raw_proxies.split(",") if p.strip()]
+# Seed session — replace if it expires.
+SEED_CI_SESSION = "ap63fteaucsom4vcm9q6ja1l54g9v9qrye"
+
+# Proxies — put your residential/ISP proxies here, one per entry.
+# Format: "http://user:pass@host:port"  or  "http://host:port"
+# Empty list = direct (will 403 from Vercel).
+HARDCODED_PROXIES = [
+    # "http://user:pass@1.2.3.4:8080",
+    # "http://user:pass@5.6.7.8:9090",
+]
+
+# ================================================
 
 GENDER_MAP = {"1": "male", "2": "female"}
 
@@ -77,12 +87,27 @@ def _valid_proxy(p: str | None) -> str | None:
     return p
 
 
-def _proxy() -> str | None:
-    for p in PROXIES:
-        v = _valid_proxy(p)
-        if v:
-            return v
-    return None
+# Loaded at import — picks the first valid proxy from HARDCODED_PROXIES.
+PROXIES: list[str] = []
+for _p in HARDCODED_PROXIES:
+    _v = _valid_proxy(_p)
+    if _v:
+        PROXIES.append(_v)
+
+_proxy_idx = 0
+
+
+def current_proxy() -> str | None:
+    if not PROXIES:
+        return None
+    return PROXIES[_proxy_idx % len(PROXIES)]
+
+
+def rotate_proxy() -> str | None:
+    global _proxy_idx
+    if len(PROXIES) > 1:
+        _proxy_idx += 1
+    return current_proxy()
 
 
 def send_sms(message: str) -> None:
@@ -133,9 +158,8 @@ def append_response(entry: dict) -> None:
         pass
 
 
-def _build_session(seed: str) -> cffi.Session:
+def _build_session(seed: str, proxy: str | None) -> cffi.Session:
     s = cffi.Session(impersonate=IMPERSONATE)
-    proxy = _proxy()
     if proxy:
         s.proxies = {"http": proxy, "https": proxy}
     s.headers.update({
@@ -150,7 +174,7 @@ def _build_session(seed: str) -> cffi.Session:
     return s
 
 
-def _prime(session: cffi.Session) -> str:
+def _prime(session: cffi.Session, proxy: str | None) -> str:
     try:
         session.get(LANDING_URL, timeout=(10, PROXY_TIMEOUT))
     except Exception as e:
@@ -162,7 +186,7 @@ def _prime(session: cffi.Session) -> str:
             "ci_session": ci,
             "fetched_at": now_iso(),
             "source":     "auto",
-            "proxy":      _proxy() or "direct",
+            "proxy":      proxy or "direct",
         })
     return ci
 
@@ -204,25 +228,48 @@ def verify_pan(pan: str) -> dict:
         return {"status": 0, "message": "PAN number is required", "timestamp": now_local()}
 
     seed = _current_seed()
-    session = _build_session(seed)
+    proxy = current_proxy()
+    session = _build_session(seed, proxy)
 
+    # first attempt
     try:
         r = _post_verify(session, pan)
     except Exception:
-        session = _build_session(seed)
+        # retry once on fresh socket (same proxy)
+        session = _build_session(seed, proxy)
         try:
             r = _post_verify(session, pan)
         except Exception as e2:
-            send_sms(f"PAN verification error: {e2}")
-            return {"status": 0, "message": f"request failed: {e2}", "timestamp": now_local()}
+            # dead proxy -> rotate to next in pool
+            if len(PROXIES) > 1:
+                proxy = rotate_proxy()
+                session = _build_session(seed, proxy)
+                try:
+                    r = _post_verify(session, pan)
+                except Exception as e3:
+                    send_sms(f"PAN verification error: {e3}")
+                    return {"status": 0, "message": f"request failed: {e3}", "timestamp": now_local()}
+            else:
+                send_sms(f"PAN verification error: {e2}")
+                return {"status": 0, "message": f"request failed: {e2}", "timestamp": now_local()}
 
+    # 401/403 -> prime through same proxy and retry
     if r.status_code in (401, 403):
-        try:
-            _prime(session)
-            r = _post_verify(session, pan)
-        except Exception as e:
-            send_sms(f"PAN verification: re-prime failed: {e}")
-            return {"status": 0, "message": f"re-prime failed: {e}", "timestamp": now_local()}
+        new_ci = _prime(session, proxy)
+        if new_ci:
+            session = _build_session(new_ci, proxy)
+            try:
+                r = _post_verify(session, pan)
+            except Exception as e:
+                send_sms(f"PAN verification: re-prime verify failed: {e}")
+                return {"status": 0, "message": f"re-prime verify failed: {e}", "timestamp": now_local()}
+        else:
+            send_sms(f"PAN verification: prime failed (HTTP {r.status_code}) — proxy likely blocked")
+            return {
+                "status": 0,
+                "message": f"prime failed — proxy IP likely blocked (HTTP {r.status_code})",
+                "timestamp": now_local(),
+            }
 
     api_status, api_message, inner, raw_err = _parse_payload(r)
 
@@ -252,20 +299,23 @@ def verify_pan(pan: str) -> dict:
         },
     })
 
+    # logical session expiry inside 200 -> prime through same proxy, retry once
     if str(api_status) == "4" and api_message.lower() == "session expired":
         send_sms("PAN verification: Session Expired — re-priming")
-        try:
-            _prime(session)
-            r2 = _post_verify(session, pan)
-            api_status, api_message, inner, raw_err = _parse_payload(r2)
-            append_response({
-                "timestamp": now_local(), "timestamp_iso": now_iso(),
-                "pan": pan, "http_code": r2.status_code,
-                "response": {"status": api_status, "message": api_message},
-                "note": "after_reprime",
-            })
-        except Exception as e:
-            send_sms(f"PAN verification: re-prime failed: {e}")
+        new_ci = _prime(session, proxy)
+        if new_ci:
+            session = _build_session(new_ci, proxy)
+            try:
+                r2 = _post_verify(session, pan)
+                api_status, api_message, inner, raw_err = _parse_payload(r2)
+                append_response({
+                    "timestamp": now_local(), "timestamp_iso": now_iso(),
+                    "pan": pan, "http_code": r2.status_code,
+                    "response": {"status": api_status, "message": api_message},
+                    "note": "after_reprime",
+                })
+            except Exception as e:
+                send_sms(f"PAN verification: re-prime failed: {e}")
 
     elif str(api_status) != "1" and api_message:
         send_sms(f"PAN verification error: {api_message}")
@@ -296,7 +346,7 @@ def health():
             "has_cookie":  bool(store.get("ci_session") or SEED_CI_SESSION),
             "source":      store.get("source", "seed"),
             "fetched_at":  store.get("fetched_at"),
-            "proxy":       _proxy() or "direct",
+            "proxy":       current_proxy() or "direct",
             "proxy_pool":  len(PROXIES),
             "impersonate": IMPERSONATE,
         },
@@ -323,13 +373,14 @@ def verify_post():
 @app.post("/prime")
 def prime():
     seed = _current_seed()
-    session = _build_session(seed)
-    ci = _prime(session)
+    proxy = current_proxy()
+    session = _build_session(seed, proxy)
+    ci = _prime(session, proxy)
     if ci:
         return jsonify({"status": 1, "message": "session primed",
-                        "proxy": _proxy() or "direct",
+                        "proxy": proxy or "direct",
                         "ci_session": ci[:8] + "..."})
-    return jsonify({"status": 0, "message": "prime failed"}), 500
+    return jsonify({"status": 0, "message": "prime failed — proxy likely blocked"}), 500
 
 
 @app.route("/", defaults={"path": ""})
